@@ -7,10 +7,6 @@ on:
         description: 'اسم مجلد النتيجة'
         required: true
         default: 'ilyass'
-      dumper_version:
-        description: 'إصدار Il2CppDumper'
-        required: false
-        default: 'v6.7.40'
       release_tag:
         description: 'وسم الـ Release (اتركه فارغاً = أحدث Release)'
         required: false
@@ -28,7 +24,6 @@ jobs:
 
     env:
       GAME_NAME: ${{ inputs.game_name || github.event.repository.name }}
-      DUMPER_VERSION: ${{ inputs.dumper_version || 'v6.7.40' }}
 
     steps:
       - name: Checkout
@@ -89,74 +84,69 @@ jobs:
           bash scripts/locate.sh work/extracted | tee work/locations.env
           grep -E '^[A-Za-z_][A-Za-z0-9_]*=' work/locations.env >> "$GITHUB_ENV"
 
-      - name: Download Il2CppDumper
-        run: |
-          set -e
-          VER="$DUMPER_VERSION"
-          mkdir -p tools
-          for name in \
-            "Il2CppDumper-net6-${VER}.zip" \
-            "Il2CppDumper-netcore-${VER}.zip" \
-            "Il2CppDumper-${VER}.zip"; do
-            echo "Trying: $name"
-            if curl -fsSL -o tools/dumper.zip \
-              "https://github.com/Perfare/Il2CppDumper/releases/download/${VER}/${name}"; then
-              echo "Downloaded: $name"
-              break
-            fi
-          done
-          [ -s tools/dumper.zip ] || { echo "Failed to download Il2CppDumper"; exit 1; }
-          cd tools && unzip -q -o dumper.zip && ls -la
-
-      - name: Diagnose metadata magic
-        run: |
-          echo "=== locations.env ==="
-          cat work/locations.env
-          echo "=== UF ==="
-          UF="$PWD/${UNITY_FRAMEWORK}"
-          MD="$PWD/${METADATA}"
-          ls -lh "$UF" || true
-          file "$UF" || true
-          echo "UF first 16 bytes:"
-          od -An -tx1 -N16 "$UF" 2>/dev/null || xxd -l 16 "$UF" || true
-          echo "=== Metadata ==="
-          if [ -n "${METADATA:-}" ] && [ -f "$MD" ]; then
-            ls -lh "$MD"
-            echo "MD first 16 bytes:"
-            od -An -tx1 -N16 "$MD" 2>/dev/null || xxd -l 16 "$MD" || true
-            echo "Expected IL2CPP metadata magic: af 1b b1 fa"
-          else
-            echo "METADATA missing"
-          fi
-
-      - name: Run Il2CppDumper
+      - name: Build & Run Il2CppDumper (with v31 fallback patch)
         run: |
           set -uo pipefail
           mkdir -p out
           UF="$PWD/${UNITY_FRAMEWORK}"
           MD="$PWD/${METADATA}"
-
           echo "UF=$UF"
           echo "MD=$MD"
           ls -lh "$UF" "$MD" || true
 
-          DUMPER_DLL=$(find tools -maxdepth 3 -iname "Il2CppDumper.dll" | head -1)
-          echo "DUMPER_DLL=$DUMPER_DLL"
-          [ -n "$DUMPER_DLL" ] || { echo "Il2CppDumper.dll not found"; exit 1; }
+          rm -rf tools/Il2CppDumper-src
+          git clone --depth 1 https://github.com/Perfare/Il2CppDumper.git tools/Il2CppDumper-src
+          cd tools/Il2CppDumper-src
 
-          if [ -n "${METADATA:-}" ] && [ -f "$MD" ]; then
-            echo "Running with metadata..."
-            dotnet "$DUMPER_DLL" "$UF" "$MD" out
-          else
-            echo "Running with binary only..."
-            dotnet "$DUMPER_DLL" "$UF" out
+          # Remove Console.ReadKey to avoid non-interactive abort (exit 134)
+          grep -RIl "Console.ReadKey" . | xargs -r sed -i 's/Console\.ReadKey();/\/\/ Console.ReadKey();/g'
+
+          dotnet build Il2CppDumper/Il2CppDumper.csproj -c Release
+          DUMPER_DLL=$(find . -type f -path '*bin/Release*' -name 'Il2CppDumper.dll' | head -1)
+          echo "DUMPER_DLL=$DUMPER_DLL"
+          [ -n "$DUMPER_DLL" ] || { echo "Il2CppDumper.dll not found after build"; exit 1; }
+
+          cd ../..
+          echo "First run..."
+          dotnet "$PWD/tools/Il2CppDumper-src/${DUMPER_DLL#./}" "$UF" "$MD" out 2>&1 | tee out/dumper.log || true
+
+          if [ ! -f out/dump.cs ] && grep -qE "not a supported version\[31\]|version\[31\]" out/dumper.log; then
+            echo "Metadata v31 unsupported by master — patching v31 -> v29 and rebuilding..."
+            cd tools/Il2CppDumper-src
+            python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          for p in Path('.').rglob('*.cs'):
+              s = p.read_text(errors='ignore')
+              s2 = s
+              s2 = s2.replace('Console.ReadKey();', '// Console.ReadKey();')
+              s2 = re.sub(r'(?<![\w])version\s*!=\s*29', '(version != 29 && version != 31)', s2)
+              s2 = re.sub(r'(?<![\w])Version\s*!=\s*29', '(Version != 29 && Version != 31)', s2)
+              s2 = s2.replace('version > 29', 'version > 31')
+              s2 = s2.replace('Version > 29', 'Version > 31')
+              s2 = re.sub(r'(var\s+version\s*=\s*reader\.ReadInt32\(\);)', r'\1 if (version == 31) version = 29;', s2)
+              s2 = re.sub(r'(Version\s*=\s*reader\.ReadInt32\(\);)', r'\1 if (Version == 31) Version = 29;', s2)
+              if s2 != s:
+                  p.write_text(s2)
+                  print('patched', p)
+          PY
+            dotnet build Il2CppDumper/Il2CppDumper.csproj -c Release
+            DUMPER_DLL2=$(find . -type f -path '*bin/Release*' -name 'Il2CppDumper.dll' | head -1)
+            echo "DUMPER_DLL2=$DUMPER_DLL2"
+            cd ../..
+            echo "Second run (patched v31->v29)..."
+            dotnet "$PWD/tools/Il2CppDumper-src/${DUMPER_DLL2#./}" "$UF" "$MD" out 2>&1 | tee out/dumper.log || true
           fi
 
-          echo "dumper exit code: $?"
+          echo "=== dumper.log (tail) ==="
+          tail -80 out/dumper.log || true
           echo "=== out ==="
           ls -lh out || true
-          echo "=== out/DummyDll ==="
-          ls -lh out/DummyDll 2>/dev/null || true
+          if [ ! -f out/dump.cs ]; then
+            echo "ERROR: dump.cs not produced"
+            exit 1
+          fi
 
       - name: Parse dump.cs → targets.json
         run: |
@@ -165,7 +155,7 @@ jobs:
             echo "=== First 80 lines of targets.json ==="
             head -80 out/targets.json || true
           else
-            echo "dump.cs not produced — possibly encrypted metadata or wrong binary"
+            echo "dump.cs not produced"
           fi
 
       - name: Diagnose dump.cs
@@ -201,6 +191,7 @@ jobs:
             out/il2cpp.h
             out/stringliteral.json
             out/targets.json
+            out/dumper.log
             out/DummyDll/**
             dump_${{ env.GAME_NAME }}.zip
             work/locations.env
