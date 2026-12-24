@@ -44,7 +44,7 @@ jobs:
         with:
           dotnet-version: '6.0.x'
 
-      - name: Download latest Release asset (IPA)
+      - name: Download Release asset (IPA)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -87,14 +87,17 @@ jobs:
         run: |
           set -o pipefail
           bash scripts/locate.sh work/extracted | tee work/locations.env
-          cat work/locations.env >> "$GITHUB_ENV"
+          grep -E '^[A-Za-z_][A-Za-z0-9_]*=' work/locations.env >> "$GITHUB_ENV"
 
       - name: Download Il2CppDumper
         run: |
           set -e
           VER="$DUMPER_VERSION"
           mkdir -p tools
-          for name in "Il2CppDumper-net6-${VER}.zip" "Il2CppDumper-netcore-${VER}.zip" "Il2CppDumper-${VER}.zip"; do
+          for name in \
+            "Il2CppDumper-net6-${VER}.zip" \
+            "Il2CppDumper-netcore-${VER}.zip" \
+            "Il2CppDumper-${VER}.zip"; do
             echo "Trying: $name"
             if curl -fsSL -o tools/dumper.zip \
               "https://github.com/Perfare/Il2CppDumper/releases/download/${VER}/${name}"; then
@@ -105,20 +108,54 @@ jobs:
           [ -s tools/dumper.zip ] || { echo "Failed to download Il2CppDumper"; exit 1; }
           cd tools && unzip -q -o dumper.zip && ls -la
 
+      - name: Diagnose metadata magic
+        run: |
+          echo "=== locations.env ==="
+          cat work/locations.env
+          echo "=== UF ==="
+          UF="$PWD/${UNITY_FRAMEWORK}"
+          MD="$PWD/${METADATA}"
+          ls -lh "$UF" || true
+          file "$UF" || true
+          echo "UF first 16 bytes:"
+          od -An -tx1 -N16 "$UF" 2>/dev/null || xxd -l 16 "$UF" || true
+          echo "=== Metadata ==="
+          if [ -n "${METADATA:-}" ] && [ -f "$MD" ]; then
+            ls -lh "$MD"
+            echo "MD first 16 bytes:"
+            od -An -tx1 -N16 "$MD" 2>/dev/null || xxd -l 16 "$MD" || true
+            echo "Expected IL2CPP metadata magic: af 1b b1 fa"
+          else
+            echo "METADATA missing"
+          fi
+
       - name: Run Il2CppDumper
         run: |
-          set -e
+          set -uo pipefail
           mkdir -p out
-          cd tools
-          if [ -n "${METADATA:-}" ] && [ -f "${METADATA}" ]; then
-            echo "Running with metadata: $METADATA"
-            dotnet Il2CppDumper.dll "$UNITY_FRAMEWORK" "$METADATA" ../out || true
+          UF="$PWD/${UNITY_FRAMEWORK}"
+          MD="$PWD/${METADATA}"
+
+          echo "UF=$UF"
+          echo "MD=$MD"
+          ls -lh "$UF" "$MD" || true
+
+          DUMPER_DLL=$(find tools -maxdepth 3 -iname "Il2CppDumper.dll" | head -1)
+          echo "DUMPER_DLL=$DUMPER_DLL"
+          [ -n "$DUMPER_DLL" ] || { echo "Il2CppDumper.dll not found"; exit 1; }
+
+          if [ -n "${METADATA:-}" ] && [ -f "$MD" ]; then
+            echo "Running with metadata..."
+            dotnet "$DUMPER_DLL" "$UF" "$MD" out
           else
-            echo "No separate metadata found; running with binary only"
-            dotnet Il2CppDumper.dll "$UNITY_FRAMEWORK" ../out || true
+            echo "Running with binary only..."
+            dotnet "$DUMPER_DLL" "$UF" out
           fi
-          cd ..
+
+          echo "dumper exit code: $?"
+          echo "=== out ==="
           ls -lh out || true
+          echo "=== out/DummyDll ==="
           ls -lh out/DummyDll 2>/dev/null || true
 
       - name: Parse dump.cs → targets.json
@@ -131,7 +168,7 @@ jobs:
             echo "dump.cs not produced — possibly encrypted metadata or wrong binary"
           fi
 
-      - name: Diagnose (class counts + key classes)
+      - name: Diagnose dump.cs
         run: |
           if [ -f out/dump.cs ]; then
             echo "Total lines: $(wc -l < out/dump.cs)"
@@ -140,14 +177,18 @@ jobs:
             grep -nE "^public (sealed |abstract |static )*class (Player|PlayerManager|GameManager|RoomManager|Camera|Transform)\b" out/dump.cs | head -40 || true
             echo "=== Image headers ==="
             grep -E "Image [0-9]+:" out/dump.cs | head -20 || true
+          else
+            echo "No dump.cs"
           fi
 
       - name: Package outputs
         run: |
-          cd out
-          zip -qr ../dump_${GAME_NAME}.zip . || true
-          cd ..
-          ls -lh dump_${GAME_NAME}.zip || true
+          if [ -d out ]; then
+            cd out
+            zip -qr ../dump_${GAME_NAME}.zip . || true
+            cd ..
+          fi
+          ls -lh dump_${GAME_NAME}.zip 2>/dev/null || true
 
       - name: Upload artifacts
         if: always()
