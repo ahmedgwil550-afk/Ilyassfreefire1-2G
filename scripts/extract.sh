@@ -14,7 +14,7 @@ ls -la "$DEST" | head -30
 echo "[extract] Payload:"
 ls -la "$DEST/Payload" 2>/dev/null | head -10 || true
 
-echo "[extract] nested zips > 50MB (freefireth.zip / fluorite.zip / ...):"
+echo "[extract] nested zips > 50MB:"
 find "$DEST" -maxdepth 6 -type f -iname "*.zip" -size +50M -print0 | while IFS= read -r -d '' z; do
   sz=$(du -h "$z" | cut -f1)
   echo "  → $z ($sz)"
