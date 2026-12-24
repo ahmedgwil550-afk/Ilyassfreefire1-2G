@@ -1,0 +1,167 @@
+name: Il2Cpp Auto Dumper
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_name:
+        description: 'اسم مجلد النتيجة'
+        required: true
+        default: 'ilyass'
+      dumper_version:
+        description: 'إصدار Il2CppDumper'
+        required: false
+        default: 'v6.7.40'
+      release_tag:
+        description: 'وسم الـ Release (اتركه فارغاً = أحدث Release)'
+        required: false
+        default: ''
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      GAME_NAME: ${{ inputs.game_name || github.event.repository.name }}
+      DUMPER_VERSION: ${{ inputs.dumper_version || 'v6.7.40' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Disk & memory
+        run: |
+          df -h
+          free -h
+
+      - name: Setup .NET 6
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      - name: Download latest Release asset (IPA)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          mkdir -p work
+          TAG="${{ inputs.release_tag || github.event.release.tag_name }}"
+          REPO="${{ github.repository }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release view --repo "$REPO" --json tagName -q .tagName)
+          fi
+          echo "Using release: $REPO @ $TAG"
+          gh release download "$TAG" --repo "$REPO" --dir work --clobber
+          ls -lh work
+          asset=$(find work -maxdepth 1 -type f | head -1)
+          [ -n "$asset" ] || { echo "No asset found in release"; exit 1; }
+          name=$(basename "$asset")
+          echo "Asset: $name ($(du -h "$asset" | cut -f1))"
+          if [[ "$name" == *.zip ]]; then
+            if unzip -l "$asset" 2>/dev/null | grep -qE '\.ipa$'; then
+              echo "Zip contains an IPA — extracting wrapper"
+              unzip -q -o "$asset" -d work/wrap
+              ipa=$(find work/wrap -name '*.ipa' | head -1)
+              [ -n "$ipa" ] || { echo "No .ipa inside zip"; exit 1; }
+              mv "$ipa" work/input.ipa
+            else
+              echo "Zip is actually the IPA — renaming"
+              mv "$asset" work/input.ipa
+            fi
+          else
+            mv "$asset" work/input.ipa
+          fi
+          ls -lh work/input.ipa
+          file work/input.ipa || true
+
+      - name: Extract IPA + nested payloads
+        run: bash scripts/extract.sh work/input.ipa work/extracted
+
+      - name: Locate UnityFramework + global-metadata.dat
+        id: locate
+        run: |
+          set -o pipefail
+          bash scripts/locate.sh work/extracted | tee work/locations.env
+          cat work/locations.env >> "$GITHUB_ENV"
+
+      - name: Download Il2CppDumper
+        run: |
+          set -e
+          VER="$DUMPER_VERSION"
+          mkdir -p tools
+          for name in "Il2CppDumper-net6-${VER}.zip" "Il2CppDumper-netcore-${VER}.zip" "Il2CppDumper-${VER}.zip"; do
+            echo "Trying: $name"
+            if curl -fsSL -o tools/dumper.zip \
+              "https://github.com/Perfare/Il2CppDumper/releases/download/${VER}/${name}"; then
+              echo "Downloaded: $name"
+              break
+            fi
+          done
+          [ -s tools/dumper.zip ] || { echo "Failed to download Il2CppDumper"; exit 1; }
+          cd tools && unzip -q -o dumper.zip && ls -la
+
+      - name: Run Il2CppDumper
+        run: |
+          set -e
+          mkdir -p out
+          cd tools
+          if [ -n "${METADATA:-}" ] && [ -f "${METADATA}" ]; then
+            echo "Running with metadata: $METADATA"
+            dotnet Il2CppDumper.dll "$UNITY_FRAMEWORK" "$METADATA" ../out || true
+          else
+            echo "No separate metadata found; running with binary only"
+            dotnet Il2CppDumper.dll "$UNITY_FRAMEWORK" ../out || true
+          fi
+          cd ..
+          ls -lh out || true
+          ls -lh out/DummyDll 2>/dev/null || true
+
+      - name: Parse dump.cs → targets.json
+        run: |
+          if [ -f out/dump.cs ]; then
+            python3 scripts/parse_dump_v2.py out/dump.cs > out/targets.json || true
+            echo "=== First 80 lines of targets.json ==="
+            head -80 out/targets.json || true
+          else
+            echo "dump.cs not produced — possibly encrypted metadata or wrong binary"
+          fi
+
+      - name: Diagnose (class counts + key classes)
+        run: |
+          if [ -f out/dump.cs ]; then
+            echo "Total lines: $(wc -l < out/dump.cs)"
+            echo "Total classes: $(grep -cE '^public (sealed |abstract |static )*class ' out/dump.cs || true)"
+            echo "=== Key class search ==="
+            grep -nE "^public (sealed |abstract |static )*class (Player|PlayerManager|GameManager|RoomManager|Camera|Transform)\b" out/dump.cs | head -40 || true
+            echo "=== Image headers ==="
+            grep -E "Image [0-9]+:" out/dump.cs | head -20 || true
+          fi
+
+      - name: Package outputs
+        run: |
+          cd out
+          zip -qr ../dump_${GAME_NAME}.zip . || true
+          cd ..
+          ls -lh dump_${GAME_NAME}.zip || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: il2cpp-${{ env.GAME_NAME }}-${{ github.run_id }}
+          path: |
+            out/dump.cs
+            out/script.py
+            out/il2cpp.h
+            out/stringliteral.json
+            out/targets.json
+            out/DummyDll/**
+            dump_${{ env.GAME_NAME }}.zip
+            work/locations.env
+          retention-days: 7
+          if-no-files-found: warn
