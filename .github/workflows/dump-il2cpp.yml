@@ -198,66 +198,104 @@ jobs:
           from pathlib import Path
           import re
 
-          # PATCH 1: MetadataClass.cs - methodIndex exists in v31 too
+          # ---------- PATCH 1: methodIndex re-added in v31 ----------
           mc = Path('Il2CppDumper/Il2Cpp/MetadataClass.cs')
           if mc.exists():
               s = mc.read_text(encoding='utf-8')
-              pattern = r'(\[Version\(Max\s*=\s*24\.1\)\])\s*\n(\s*)public\s+int\s+methodIndex;'
-              repl = r'\1\n\2[Version(Min = 31)]\n\2public int methodIndex;'
-              s_new = re.sub(pattern, repl, s, count=1)
-              if s_new != s:
-                  mc.write_text(s_new, encoding='utf-8')
-                  print("PATCH 1 OK: MetadataClass.cs methodIndex")
+              s2, n = re.subn(
+                  r'(\[Version\(Max\s*=\s*24\.1\)\])\s*\n(\s*)public\s+int\s+methodIndex;',
+                  r'\1\n\2[Version(Min = 31)]\n\2public int methodIndex;',
+                  s, count=1
+              )
+              if n:
+                  mc.write_text(s2, encoding='utf-8')
+                  print('PATCH 1 OK: MetadataClass.cs methodIndex [Version(Min=31)]')
               else:
-                  print("PATCH 1 SKIP: methodIndex pattern not found")
+                  if '[Version(Min = 31)]' in s and 'methodIndex' in s:
+                      print('PATCH 1 OK: already patched')
+                  else:
+                      print('PATCH 1 WARN: pattern not found')
           else:
-              print("PATCH 1 SKIP: MetadataClass.cs missing")
+              print('PATCH 1 WARN: MetadataClass.cs missing')
 
-          # PATCH 2: Metadata.cs - SizeOf handles multiple Version attrs
+          # ---------- PATCH 2: replace Attribute.GetCustomAttribute with helper ----------
           md = Path('Il2CppDumper/Il2Cpp/Metadata.cs')
           if md.exists():
               s = md.read_text(encoding='utf-8')
-              old = '''                var attr = (VersionAttribute)Attribute.GetCustomAttribute(i, typeof(VersionAttribute));
-                if (attr != null)
-                {
-                    if (Version < attr.Min || Version > attr.Max)
-                        continue;
-                }'''
-              new = '''                var attrs = (VersionAttribute[])i.GetCustomAttributes(typeof(VersionAttribute), false);
-                if (attrs.Length > 0)
-                {
-                    bool ok = false;
-                    foreach (var a in attrs) { if (Version >= a.Min && Version <= a.Max) { ok = true; break; } }
-                    if (!ok) continue;
-                }'''
-              if old in s:
-                  s = s.replace(old, new)
-                  md.write_text(s, encoding='utf-8')
-                  print("PATCH 2 OK: Metadata.cs SizeOf")
-              else:
-                  print("PATCH 2 SKIP: SizeOf pattern not found")
-          else:
-              print("PATCH 2 SKIP: Metadata.cs missing")
 
-          # PATCH 3: Il2CppExecutor.cs - defensive bounds check
-          ie = Path('Il2CppDumper/Utils/Il2CppExecutor.cs')
-          if ie.exists():
+              # Replace singular VersionAttribute lookup with helper call
+              pat = re.compile(
+                  r'\(VersionAttribute\)\s*Attribute\.GetCustomAttribute\s*\(\s*(\w+)\s*,\s*typeof\s*\(\s*VersionAttribute\s*\)\s*\)'
+              )
+              s2, n = pat.subn(r'GetVersionAttribute(\1)', s)
+
+              helper = '''        private VersionAttribute GetVersionAttribute(FieldInfo field)
+        {
+            var attrs = (VersionAttribute[])Attribute.GetCustomAttributes(field, typeof(VersionAttribute));
+            if (attrs.Length == 0)
+                return null;
+            foreach (var a in attrs)
+            {
+                if (Version >= a.Min && Version <= a.Max)
+                    return a;
+            }
+            return new VersionAttribute { Min = 999.0, Max = -999.0 };
+        }
+
+'''
+
+              if n and 'private VersionAttribute GetVersionAttribute(' not in s2:
+                  # Inject helper right before 'public int SizeOf('
+                  idx = s2.find('public int SizeOf(')
+                  if idx != -1:
+                      s2 = s2[:idx] + helper + s2[idx:]
+                      md.write_text(s2, encoding='utf-8')
+                      print(f'PATCH 2 OK: replaced {n} call(s) + helper injected')
+                  else:
+                      print('PATCH 2 WARN: SizeOf not found for helper injection')
+              elif 'private VersionAttribute GetVersionAttribute(' in s:
+                  md.write_text(s2, encoding='utf-8')
+                  print('PATCH 2 OK: already patched')
+              else:
+                  print('PATCH 2 WARN: Attribute.GetCustomAttribute(VersionAttribute) not found')
+          else:
+              print('PATCH 2 WARN: Metadata.cs missing')
+
+          # ---------- PATCH 3: bounds guard in GetMethodSpecName ----------
+          ie_files = list(Path('.').rglob('Il2CppExecutor.cs'))
+          if ie_files:
+              ie = ie_files[0]
               s = ie.read_text(encoding='utf-8')
-              pat = r'(public\s+string\s+GetMethodSpecName\s*\(\s*Il2CppMethodSpec\s+(\w+)\s*,[^)]*\)\s*\n\s*\{)'
-              def repl_fn(m):
-                  arg = m.group(2)
-                  return m.group(1) + f'\n        if ({arg}.methodDefinitionIndex < 0 || {arg}.methodDefinitionIndex >= metadata.methodDefs.Length) return $"<MethodSpecInvalid_{arg}.methodDefinitionIndex>";'
-              s_new = re.sub(pat, repl_fn, s, count=1)
-              if s_new != s:
-                  ie.write_text(s_new, encoding='utf-8')
-                  print("PATCH 3 OK: bounds check")
+              m = re.search(r'(public\s+string\s+GetMethodSpecName\s*\(([^)]*)\)\s*\{)', s)
+              if m:
+                  params = m.group(2)
+                  pm = re.search(r'Il2CppMethodSpec\s+(\w+)', params)
+                  var = pm.group(1) if pm else 'methodSpec'
+                  guard = (
+                      f'\n        if ({var}.methodDefinitionIndex < 0 || '
+                      f'{var}.methodDefinitionIndex >= metadata.methodDefs.Length) '
+                      f'return "<MethodSpecInvalid>";\n'
+                  )
+                  if '<MethodSpecInvalid>' not in s:
+                      s2 = s[:m.end()] + guard + s[m.end():]
+                      ie.write_text(s2, encoding='utf-8')
+                      print(f'PATCH 3 OK: bounds guard injected into {ie}')
+                  else:
+                      print('PATCH 3 OK: already patched')
               else:
-                  print("PATCH 3 SKIP: GetMethodSpecName pattern not found")
+                  print(f'PATCH 3 WARN: GetMethodSpecName not found in {ie}')
           else:
-              print("PATCH 3 SKIP: Il2CppExecutor.cs missing")
-          PY
+              print('PATCH 3 WARN: Il2CppExecutor.cs not found')
 
-          grep -RIl "Console.ReadKey" . | xargs -r sed -i 's/Console\.ReadKey();/\/\/ Console.ReadKey();/g'
+          # ---------- Neutralize Console.ReadKey ----------
+          neutralized = 0
+          for p in Path('.').rglob('*.cs'):
+              t = p.read_text(encoding='utf-8', errors='ignore')
+              if 'Console.ReadKey();' in t:
+                  p.write_text(t.replace('Console.ReadKey();', '// Console.ReadKey();'), encoding='utf-8')
+                  neutralized += 1
+          print(f'Console.ReadKey neutralized in {neutralized} file(s)')
+          PY
 
           if ! dotnet build Il2CppDumper.sln -c Release; then
             echo "::warning::Solution build failed; trying csproj"
@@ -272,8 +310,15 @@ jobs:
 
           DLL=$(find tools/Il2CppDumper \
             -type f \
-            -path '*/bin/Release/*/Il2CppDumper.dll' \
+            -path '*/bin/Release/net8.0/Il2CppDumper.dll' \
             -print -quit)
+
+          if [ -z "$DLL" ]; then
+            DLL=$(find tools/Il2CppDumper \
+              -type f \
+              -path '*/bin/Release/*/Il2CppDumper.dll' \
+              -print -quit)
+          fi
 
           if [ -z "$DLL" ]; then
             echo "::error::Il2CppDumper.dll not found"
@@ -296,22 +341,27 @@ jobs:
             python3 - "$CONFIG" <<'PY'
           import json
           import sys
+
           path = sys.argv[1]
           with open(path, "r", encoding="utf-8") as f:
               cfg = json.load(f)
+
           settings = {
               "RequireAnyKey": False,
               "GenerateScriptJson": True,
               "GenerateDummyDll": True
           }
+
           for key, value in settings.items():
               if key in cfg:
                   cfg[key] = value
                   print("SET:", key, "=", value)
               else:
                   print("WARN: config key missing:", key)
+
           with open(path, "w", encoding="utf-8") as f:
               json.dump(cfg, f, indent=2)
+
           print("Config update completed")
           PY
           else
@@ -320,6 +370,8 @@ jobs:
 
       - name: Run analysis
         shell: bash
+        env:
+          DOTNET_ROLL_FORWARD: Major
         run: |
           set -euo pipefail
           mkdir -p output
@@ -369,7 +421,7 @@ jobs:
           fi
 
           if [ "$CLASSES" -le 50 ]; then
-            echo "::error::dump.cs has only $CLASSES classes — v31 dump likely crashed (check dumper.log)"
+            echo "::error::dump.cs has only $CLASSES classes — v31 dump likely crashed"
             exit 1
           fi
 
@@ -435,6 +487,7 @@ jobs:
           echo "Generated output:"
           find output -maxdepth 3 -type f \
             -printf '%p (%s bytes)\n' || true
+
           echo "=== Locations ==="
           cat work/locations.env 2>/dev/null || true
 
@@ -442,11 +495,13 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+
           if [ -d output ]; then
             cd output
             zip -qr "../dump_${GAME_NAME}.zip" .
             cd ..
           fi
+
           ls -lh "dump_${GAME_NAME}.zip" 2>/dev/null || true
 
       - name: Upload analysis results
