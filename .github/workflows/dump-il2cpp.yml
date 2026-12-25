@@ -182,31 +182,86 @@ jobs:
           echo "UnityFramework SHA256: $UF_SHA"
           echo "Metadata SHA256: $MD_SHA"
 
-      - name: Clone Il2CppDumper
+      - name: Clone Il2CppDumper (Perfare + v31 patches)
         run: |
           set -euo pipefail
 
           rm -rf tools/Il2CppDumper
 
           git clone --depth 1 \
-            https://github.com/ChanGu54/Il2CppDumper.git \
+            https://github.com/Perfare/Il2CppDumper.git \
             tools/Il2CppDumper
-
-      - name: Build Il2CppDumper
-        run: |
-          set -euo pipefail
 
           cd tools/Il2CppDumper
 
-          # Neutralize Console.ReadKey() to avoid SIGABRT (exit 134) on CI
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          # PATCH 1: MetadataClass.cs - methodIndex exists in v31 too
+          mc = Path('Il2CppDumper/Il2Cpp/MetadataClass.cs')
+          if mc.exists():
+              s = mc.read_text(encoding='utf-8')
+              pattern = r'(\[Version\(Max\s*=\s*24\.1\)\])\s*\n(\s*)public\s+int\s+methodIndex;'
+              repl = r'\1\n\2[Version(Min = 31)]\n\2public int methodIndex;'
+              s_new = re.sub(pattern, repl, s, count=1)
+              if s_new != s:
+                  mc.write_text(s_new, encoding='utf-8')
+                  print("PATCH 1 OK: MetadataClass.cs methodIndex")
+              else:
+                  print("PATCH 1 SKIP: methodIndex pattern not found")
+          else:
+              print("PATCH 1 SKIP: MetadataClass.cs missing")
+
+          # PATCH 2: Metadata.cs - SizeOf handles multiple Version attrs
+          md = Path('Il2CppDumper/Il2Cpp/Metadata.cs')
+          if md.exists():
+              s = md.read_text(encoding='utf-8')
+              old = '''                var attr = (VersionAttribute)Attribute.GetCustomAttribute(i, typeof(VersionAttribute));
+                if (attr != null)
+                {
+                    if (Version < attr.Min || Version > attr.Max)
+                        continue;
+                }'''
+              new = '''                var attrs = (VersionAttribute[])i.GetCustomAttributes(typeof(VersionAttribute), false);
+                if (attrs.Length > 0)
+                {
+                    bool ok = false;
+                    foreach (var a in attrs) { if (Version >= a.Min && Version <= a.Max) { ok = true; break; } }
+                    if (!ok) continue;
+                }'''
+              if old in s:
+                  s = s.replace(old, new)
+                  md.write_text(s, encoding='utf-8')
+                  print("PATCH 2 OK: Metadata.cs SizeOf")
+              else:
+                  print("PATCH 2 SKIP: SizeOf pattern not found")
+          else:
+              print("PATCH 2 SKIP: Metadata.cs missing")
+
+          # PATCH 3: Il2CppExecutor.cs - defensive bounds check
+          ie = Path('Il2CppDumper/Utils/Il2CppExecutor.cs')
+          if ie.exists():
+              s = ie.read_text(encoding='utf-8')
+              pat = r'(public\s+string\s+GetMethodSpecName\s*\(\s*Il2CppMethodSpec\s+(\w+)\s*,[^)]*\)\s*\n\s*\{)'
+              def repl_fn(m):
+                  arg = m.group(2)
+                  return m.group(1) + f'\n        if ({arg}.methodDefinitionIndex < 0 || {arg}.methodDefinitionIndex >= metadata.methodDefs.Length) return $"<MethodSpecInvalid_{arg}.methodDefinitionIndex>";'
+              s_new = re.sub(pat, repl_fn, s, count=1)
+              if s_new != s:
+                  ie.write_text(s_new, encoding='utf-8')
+                  print("PATCH 3 OK: bounds check")
+              else:
+                  print("PATCH 3 SKIP: GetMethodSpecName pattern not found")
+          else:
+              print("PATCH 3 SKIP: Il2CppExecutor.cs missing")
+          PY
+
           grep -RIl "Console.ReadKey" . | xargs -r sed -i 's/Console\.ReadKey();/\/\/ Console.ReadKey();/g'
 
           if ! dotnet build Il2CppDumper.sln -c Release; then
             echo "::warning::Solution build failed; trying csproj"
-
-            dotnet build \
-              Il2CppDumper/Il2CppDumper.csproj \
-              -c Release
+            dotnet build Il2CppDumper/Il2CppDumper.csproj -c Release
           fi
 
       - name: Locate dumper
@@ -241,28 +296,22 @@ jobs:
             python3 - "$CONFIG" <<'PY'
           import json
           import sys
-
           path = sys.argv[1]
-
           with open(path, "r", encoding="utf-8") as f:
               cfg = json.load(f)
-
           settings = {
               "RequireAnyKey": False,
               "GenerateScriptJson": True,
               "GenerateDummyDll": True
           }
-
           for key, value in settings.items():
               if key in cfg:
                   cfg[key] = value
                   print("SET:", key, "=", value)
               else:
                   print("WARN: config key missing:", key)
-
           with open(path, "w", encoding="utf-8") as f:
               json.dump(cfg, f, indent=2)
-
           print("Config update completed")
           PY
           else
@@ -309,11 +358,18 @@ jobs:
           fi
 
           LINES=$(wc -l < output/dump.cs)
+          CLASSES=$(grep -cE '^\s*(public|internal|private).*\b(class|struct)\s+[A-Za-z_]' output/dump.cs || true)
 
           echo "dump.cs lines: $LINES"
+          echo "dump.cs classes: $CLASSES"
 
           if [ "$LINES" -le 100 ]; then
-            echo "::error::dump.cs is incomplete (100 lines or fewer)"
+            echo "::error::dump.cs is incomplete ($LINES lines)"
+            exit 1
+          fi
+
+          if [ "$CLASSES" -le 50 ]; then
+            echo "::error::dump.cs has only $CLASSES classes — v31 dump likely crashed (check dumper.log)"
             exit 1
           fi
 
@@ -377,10 +433,8 @@ jobs:
         if: always()
         run: |
           echo "Generated output:"
-
           find output -maxdepth 3 -type f \
             -printf '%p (%s bytes)\n' || true
-
           echo "=== Locations ==="
           cat work/locations.env 2>/dev/null || true
 
@@ -388,13 +442,11 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-
           if [ -d output ]; then
             cd output
             zip -qr "../dump_${GAME_NAME}.zip" .
             cd ..
           fi
-
           ls -lh "dump_${GAME_NAME}.zip" 2>/dev/null || true
 
       - name: Upload analysis results
