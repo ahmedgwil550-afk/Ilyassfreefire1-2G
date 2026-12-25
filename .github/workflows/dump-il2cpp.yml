@@ -134,37 +134,7 @@ jobs:
             exit 1
           }
 
-          python3 - "$UNITY_FRAMEWORK" "$METADATA" <<'PY'
-import sys
-from pathlib import Path
-
-uf = Path(sys.argv[1]).resolve()
-md = Path(sys.argv[2]).resolve()
-
-def app_root(path):
-    for parent in path.parents:
-        if parent.suffix == ".app":
-            return parent
-    return None
-
-uf_app = app_root(uf)
-md_app = app_root(md)
-
-print("UnityFramework:", uf)
-print("Metadata:", md)
-print("UnityFramework app:", uf_app)
-print("Metadata app:", md_app)
-
-if uf_app is None or md_app is None:
-    print("::error::Could not identify .app root")
-    raise SystemExit(1)
-
-if uf_app != md_app:
-    print(f"::error::Files belong to different app bundles: {uf_app} vs {md_app}")
-    raise SystemExit(1)
-
-print("Verified: both files belong to the same app bundle")
-PY
+          python3 scripts/verify_app.py "$UNITY_FRAMEWORK" "$METADATA"
 
           UF_SHA=$(sha256sum "$UNITY_FRAMEWORK" | awk '{print $1}')
           MD_SHA=$(sha256sum "$METADATA" | awk '{print $1}')
@@ -237,32 +207,7 @@ PY
           CONFIG="$(dirname "$DLL")/config.json"
 
           if [ -f "$CONFIG" ]; then
-            python3 - "$CONFIG" <<'PY'
-import json
-import sys
-
-path = sys.argv[1]
-with open(path, "r", encoding="utf-8") as f:
-    cfg = json.load(f)
-
-settings = {
-    "RequireAnyKey": False,
-    "GenerateScriptJson": True,
-    "GenerateDummyDll": True
-}
-
-for key, value in settings.items():
-    if key in cfg:
-        cfg[key] = value
-        print("SET:", key, "=", value)
-    else:
-        print("WARN: config key missing:", key)
-
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2)
-
-print("Config update completed")
-PY
+            python3 scripts/patch_config.py "$CONFIG"
           else
             echo "::warning::config.json not found: $CONFIG"
           fi
