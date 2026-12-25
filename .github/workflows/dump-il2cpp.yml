@@ -135,36 +135,36 @@ jobs:
           }
 
           python3 - "$UNITY_FRAMEWORK" "$METADATA" <<'PY'
-          import sys
-          from pathlib import Path
+import sys
+from pathlib import Path
 
-          uf = Path(sys.argv[1]).resolve()
-          md = Path(sys.argv[2]).resolve()
+uf = Path(sys.argv[1]).resolve()
+md = Path(sys.argv[2]).resolve()
 
-          def app_root(path):
-              for parent in path.parents:
-                  if parent.suffix == ".app":
-                      return parent
-              return None
+def app_root(path):
+    for parent in path.parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
 
-          uf_app = app_root(uf)
-          md_app = app_root(md)
+uf_app = app_root(uf)
+md_app = app_root(md)
 
-          print("UnityFramework:", uf)
-          print("Metadata:", md)
-          print("UnityFramework app:", uf_app)
-          print("Metadata app:", md_app)
+print("UnityFramework:", uf)
+print("Metadata:", md)
+print("UnityFramework app:", uf_app)
+print("Metadata app:", md_app)
 
-          if uf_app is None or md_app is None:
-              print("::error::Could not identify .app root")
-              raise SystemExit(1)
+if uf_app is None or md_app is None:
+    print("::error::Could not identify .app root")
+    raise SystemExit(1)
 
-          if uf_app != md_app:
-              print(f"::error::Files belong to different app bundles: {uf_app} vs {md_app}")
-              raise SystemExit(1)
+if uf_app != md_app:
+    print(f"::error::Files belong to different app bundles: {uf_app} vs {md_app}")
+    raise SystemExit(1)
 
-          print("Verified: both files belong to the same app bundle")
-          PY
+print("Verified: both files belong to the same app bundle")
+PY
 
           UF_SHA=$(sha256sum "$UNITY_FRAMEWORK" | awk '{print $1}')
           MD_SHA=$(sha256sum "$METADATA" | awk '{print $1}')
@@ -194,108 +194,7 @@ jobs:
 
           cd tools/Il2CppDumper
 
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          # ---------- PATCH 1: methodIndex re-added in v31 ----------
-          mc = Path('Il2CppDumper/Il2Cpp/MetadataClass.cs')
-          if mc.exists():
-              s = mc.read_text(encoding='utf-8')
-              s2, n = re.subn(
-                  r'(\[Version\(Max\s*=\s*24\.1\)\])\s*\n(\s*)public\s+int\s+methodIndex;',
-                  r'\1\n\2[Version(Min = 31)]\n\2public int methodIndex;',
-                  s, count=1
-              )
-              if n:
-                  mc.write_text(s2, encoding='utf-8')
-                  print('PATCH 1 OK: MetadataClass.cs methodIndex [Version(Min=31)]')
-              else:
-                  if '[Version(Min = 31)]' in s and 'methodIndex' in s:
-                      print('PATCH 1 OK: already patched')
-                  else:
-                      print('PATCH 1 WARN: pattern not found')
-          else:
-              print('PATCH 1 WARN: MetadataClass.cs missing')
-
-          # ---------- PATCH 2: replace Attribute.GetCustomAttribute with helper ----------
-          md = Path('Il2CppDumper/Il2Cpp/Metadata.cs')
-          if md.exists():
-              s = md.read_text(encoding='utf-8')
-
-              # Replace singular VersionAttribute lookup with helper call
-              pat = re.compile(
-                  r'\(VersionAttribute\)\s*Attribute\.GetCustomAttribute\s*\(\s*(\w+)\s*,\s*typeof\s*\(\s*VersionAttribute\s*\)\s*\)'
-              )
-              s2, n = pat.subn(r'GetVersionAttribute(\1)', s)
-
-              helper = '''        private VersionAttribute GetVersionAttribute(FieldInfo field)
-        {
-            var attrs = (VersionAttribute[])Attribute.GetCustomAttributes(field, typeof(VersionAttribute));
-            if (attrs.Length == 0)
-                return null;
-            foreach (var a in attrs)
-            {
-                if (Version >= a.Min && Version <= a.Max)
-                    return a;
-            }
-            return new VersionAttribute { Min = 999.0, Max = -999.0 };
-        }
-
-'''
-
-              if n and 'private VersionAttribute GetVersionAttribute(' not in s2:
-                  # Inject helper right before 'public int SizeOf('
-                  idx = s2.find('public int SizeOf(')
-                  if idx != -1:
-                      s2 = s2[:idx] + helper + s2[idx:]
-                      md.write_text(s2, encoding='utf-8')
-                      print(f'PATCH 2 OK: replaced {n} call(s) + helper injected')
-                  else:
-                      print('PATCH 2 WARN: SizeOf not found for helper injection')
-              elif 'private VersionAttribute GetVersionAttribute(' in s:
-                  md.write_text(s2, encoding='utf-8')
-                  print('PATCH 2 OK: already patched')
-              else:
-                  print('PATCH 2 WARN: Attribute.GetCustomAttribute(VersionAttribute) not found')
-          else:
-              print('PATCH 2 WARN: Metadata.cs missing')
-
-          # ---------- PATCH 3: bounds guard in GetMethodSpecName ----------
-          ie_files = list(Path('.').rglob('Il2CppExecutor.cs'))
-          if ie_files:
-              ie = ie_files[0]
-              s = ie.read_text(encoding='utf-8')
-              m = re.search(r'(public\s+string\s+GetMethodSpecName\s*\(([^)]*)\)\s*\{)', s)
-              if m:
-                  params = m.group(2)
-                  pm = re.search(r'Il2CppMethodSpec\s+(\w+)', params)
-                  var = pm.group(1) if pm else 'methodSpec'
-                  guard = (
-                      f'\n        if ({var}.methodDefinitionIndex < 0 || '
-                      f'{var}.methodDefinitionIndex >= metadata.methodDefs.Length) '
-                      f'return "<MethodSpecInvalid>";\n'
-                  )
-                  if '<MethodSpecInvalid>' not in s:
-                      s2 = s[:m.end()] + guard + s[m.end():]
-                      ie.write_text(s2, encoding='utf-8')
-                      print(f'PATCH 3 OK: bounds guard injected into {ie}')
-                  else:
-                      print('PATCH 3 OK: already patched')
-              else:
-                  print(f'PATCH 3 WARN: GetMethodSpecName not found in {ie}')
-          else:
-              print('PATCH 3 WARN: Il2CppExecutor.cs not found')
-
-          # ---------- Neutralize Console.ReadKey ----------
-          neutralized = 0
-          for p in Path('.').rglob('*.cs'):
-              t = p.read_text(encoding='utf-8', errors='ignore')
-              if 'Console.ReadKey();' in t:
-                  p.write_text(t.replace('Console.ReadKey();', '// Console.ReadKey();'), encoding='utf-8')
-                  neutralized += 1
-          print(f'Console.ReadKey neutralized in {neutralized} file(s)')
-          PY
+          python3 "$GITHUB_WORKSPACE/scripts/patch_dumper.py"
 
           if ! dotnet build Il2CppDumper.sln -c Release; then
             echo "::warning::Solution build failed; trying csproj"
@@ -339,31 +238,31 @@ jobs:
 
           if [ -f "$CONFIG" ]; then
             python3 - "$CONFIG" <<'PY'
-          import json
-          import sys
+import json
+import sys
 
-          path = sys.argv[1]
-          with open(path, "r", encoding="utf-8") as f:
-              cfg = json.load(f)
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
 
-          settings = {
-              "RequireAnyKey": False,
-              "GenerateScriptJson": True,
-              "GenerateDummyDll": True
-          }
+settings = {
+    "RequireAnyKey": False,
+    "GenerateScriptJson": True,
+    "GenerateDummyDll": True
+}
 
-          for key, value in settings.items():
-              if key in cfg:
-                  cfg[key] = value
-                  print("SET:", key, "=", value)
-              else:
-                  print("WARN: config key missing:", key)
+for key, value in settings.items():
+    if key in cfg:
+        cfg[key] = value
+        print("SET:", key, "=", value)
+    else:
+        print("WARN: config key missing:", key)
 
-          with open(path, "w", encoding="utf-8") as f:
-              json.dump(cfg, f, indent=2)
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
 
-          print("Config update completed")
-          PY
+print("Config update completed")
+PY
           else
             echo "::warning::config.json not found: $CONFIG"
           fi
