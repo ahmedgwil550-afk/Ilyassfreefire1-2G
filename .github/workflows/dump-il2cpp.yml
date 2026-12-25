@@ -1,3 +1,4 @@
+
 name: Il2Cpp Auto Dumper
 
 on:
@@ -34,10 +35,10 @@ jobs:
           df -h
           free -h
 
-      - name: Setup .NET 6
+      - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '6.0.x'
+          dotnet-version: '8.0.x'
 
       - name: Download Release asset (IPA)
         env:
@@ -84,65 +85,83 @@ jobs:
           bash scripts/locate.sh work/extracted | tee work/locations.env
           grep -E '^[A-Za-z_][A-Za-z0-9_]*=' work/locations.env >> "$GITHUB_ENV"
 
-      - name: Build & Run Il2CppDumper (with v31 fallback patch)
+      - name: Build & Run Il2CppDumper
         run: |
-          set -uo pipefail
+          set -euo pipefail
+
           mkdir -p out
+
           UF="$PWD/${UNITY_FRAMEWORK}"
           MD="$PWD/${METADATA}"
+
           echo "UF=$UF"
           echo "MD=$MD"
-          ls -lh "$UF" "$MD" || true
+
+          ls -lh "$UF" "$MD"
 
           rm -rf tools/Il2CppDumper-src
-          git clone --depth 1 https://github.com/Perfare/Il2CppDumper.git tools/Il2CppDumper-src
+
+          git clone --depth 1 \
+            https://github.com/ChanGu54/Il2CppDumper.git \
+            tools/Il2CppDumper-src
+
           cd tools/Il2CppDumper-src
 
-          # Remove Console.ReadKey to avoid non-interactive abort (exit 134)
-          grep -RIl "Console.ReadKey" . | xargs -r sed -i 's/Console\.ReadKey();/\/\/ Console.ReadKey();/g'
+          echo "=== Building Il2CppDumper ==="
 
-          dotnet build Il2CppDumper/Il2CppDumper.csproj -c Release
-          DUMPER_DLL=$(find . -type f -path '*bin/Release*' -name 'Il2CppDumper.dll' | head -1)
+          dotnet build Il2CppDumper.sln -c Release
+
+          DUMPER_DLL=$(find . \
+            -type f \
+            -path '*/bin/Release/net8.0/Il2CppDumper.dll' \
+            | head -1)
+
           echo "DUMPER_DLL=$DUMPER_DLL"
-          [ -n "$DUMPER_DLL" ] || { echo "Il2CppDumper.dll not found after build"; exit 1; }
 
-          cd ../..
-          echo "First run..."
-          dotnet "$PWD/tools/Il2CppDumper-src/${DUMPER_DLL#./}" "$UF" "$MD" out 2>&1 | tee out/dumper.log || true
+          [ -n "$DUMPER_DLL" ] || {
+            echo "ERROR: Il2CppDumper.dll not found"
+            exit 1
+          }
 
-          if [ ! -f out/dump.cs ] && grep -qE "not a supported version\[31\]|version\[31\]" out/dumper.log; then
-            echo "Metadata v31 unsupported by master — patching v31 -> v29 and rebuilding..."
-            cd tools/Il2CppDumper-src
-            python3 - <<'PY'
-          from pathlib import Path
-          import re
+          CONFIG="$(dirname "$DUMPER_DLL")/config.json"
 
-          for p in Path('.').rglob('*.cs'):
-              s = p.read_text(errors='ignore')
-              s2 = s
-              s2 = s2.replace('Console.ReadKey();', '// Console.ReadKey();')
-              s2 = re.sub(r'(?<![\w])version\s*!=\s*29', '(version != 29 && version != 31)', s2)
-              s2 = re.sub(r'(?<![\w])Version\s*!=\s*29', '(Version != 29 && Version != 31)', s2)
-              s2 = s2.replace('version > 29', 'version > 31')
-              s2 = s2.replace('Version > 29', 'Version > 31')
-              s2 = re.sub(r'(var\s+version\s*=\s*reader\.ReadInt32\(\);)', r'\1 if (version == 31) version = 29;', s2)
-              s2 = re.sub(r'(Version\s*=\s*reader\.ReadInt32\(\);)', r'\1 if (Version == 31) Version = 29;', s2)
-              if s2 != s:
-                  p.write_text(s2)
-                  print('patched', p)
+          if [ -f "$CONFIG" ]; then
+            echo "Disabling RequireAnyKey"
+
+            python3 - "$CONFIG" <<'PY'
+          import json
+          import sys
+
+          path = sys.argv[1]
+
+          with open(path, "r", encoding="utf-8") as f:
+              config = json.load(f)
+
+          config["RequireAnyKey"] = False
+
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(config, f, indent=2)
+
+          print("RequireAnyKey = false")
           PY
-            dotnet build Il2CppDumper/Il2CppDumper.csproj -c Release
-            DUMPER_DLL2=$(find . -type f -path '*bin/Release*' -name 'Il2CppDumper.dll' | head -1)
-            echo "DUMPER_DLL2=$DUMPER_DLL2"
-            cd ../..
-            echo "Second run (patched v31->v29)..."
-            dotnet "$PWD/tools/Il2CppDumper-src/${DUMPER_DLL2#./}" "$UF" "$MD" out 2>&1 | tee out/dumper.log || true
           fi
 
-          echo "=== dumper.log (tail) ==="
-          tail -80 out/dumper.log || true
-          echo "=== out ==="
-          ls -lh out || true
+          cd ../../
+
+          echo "=== Running Il2CppDumper ==="
+
+          dotnet "$PWD/tools/Il2CppDumper-src/${DUMPER_DLL#./}" \
+            "$UF" \
+            "$MD" \
+            "$PWD/out" \
+            2>&1 | tee out/dumper.log
+
+          echo "=== Dumper log ==="
+          tail -80 out/dumper.log
+
+          echo "=== Output files ==="
+          ls -lah out
+
           if [ ! -f out/dump.cs ]; then
             echo "ERROR: dump.cs not produced"
             exit 1
@@ -188,6 +207,7 @@ jobs:
           path: |
             out/dump.cs
             out/script.py
+            out/script.json
             out/il2cpp.h
             out/stringliteral.json
             out/targets.json
