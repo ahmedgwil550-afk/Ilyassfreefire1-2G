@@ -1,5 +1,4 @@
-
-name: Il2Cpp Auto Dumper
+name: IL2CPP Analysis
 
 on:
   workflow_dispatch:
@@ -7,11 +6,12 @@ on:
       game_name:
         description: 'اسم مجلد النتيجة'
         required: true
-        default: 'ilyass'
+        default: 'ff_ob56'
       release_tag:
-        description: 'وسم الـ Release (اتركه فارغاً = أحدث Release)'
+        description: 'وسم الـ Release (فارغ = أحدث Release)'
         required: false
         default: ''
+
   release:
     types: [published]
 
@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 jobs:
-  dump:
+  analyze:
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -27,107 +27,217 @@ jobs:
       GAME_NAME: ${{ inputs.game_name || github.event.repository.name }}
 
     steps:
-      - name: Checkout
+      - name: Checkout project
         uses: actions/checkout@v4
 
-      - name: Disk & memory
-        run: |
-          df -h
-          free -h
-
-      - name: Setup .NET 8
+      - name: Install .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip zip file binutils python3-pip
+          pip3 install --quiet lief
 
       - name: Download Release asset (IPA)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p work
+
           TAG="${{ inputs.release_tag || github.event.release.tag_name }}"
           REPO="${{ github.repository }}"
+
           if [ -z "$TAG" ]; then
             TAG=$(gh release view --repo "$REPO" --json tagName -q .tagName)
           fi
+
           echo "Using release: $REPO @ $TAG"
-          gh release download "$TAG" --repo "$REPO" --dir work --clobber
+
+          gh release download "$TAG" \
+            --repo "$REPO" \
+            --dir work \
+            --clobber
+
           ls -lh work
-          asset=$(find work -maxdepth 1 -type f | head -1)
-          [ -n "$asset" ] || { echo "No asset found in release"; exit 1; }
+
+          asset=$(find work -maxdepth 1 -type f \
+            ! -name 'input.ipa' \
+            ! -name '*.env' | head -1)
+
+          [ -n "$asset" ] || {
+            echo "::error::No release asset found"
+            exit 1
+          }
+
           name=$(basename "$asset")
           echo "Asset: $name ($(du -h "$asset" | cut -f1))"
+
           if [[ "$name" == *.zip ]]; then
             if unzip -l "$asset" 2>/dev/null | grep -qE '\.ipa$'; then
-              echo "Zip contains an IPA — extracting wrapper"
+              echo "Zip contains an IPA"
               unzip -q -o "$asset" -d work/wrap
-              ipa=$(find work/wrap -name '*.ipa' | head -1)
-              [ -n "$ipa" ] || { echo "No .ipa inside zip"; exit 1; }
+
+              ipa=$(find work/wrap -name '*.ipa' -print -quit)
+
+              [ -n "$ipa" ] || {
+                echo "::error::No IPA inside wrapper"
+                exit 1
+              }
+
               mv "$ipa" work/input.ipa
             else
-              echo "Zip is actually the IPA — renaming"
+              echo "Renaming ZIP to IPA"
               mv "$asset" work/input.ipa
             fi
           else
             mv "$asset" work/input.ipa
           fi
+
           ls -lh work/input.ipa
           file work/input.ipa || true
 
-      - name: Extract IPA + nested payloads
-        run: bash scripts/extract.sh work/input.ipa work/extracted
+      - name: Extract IPA + payloads
+        run: |
+          set -euo pipefail
+          bash scripts/extract.sh work/input.ipa work/extracted
 
       - name: Locate UnityFramework + global-metadata.dat
         id: locate
-        run: |
-          set -o pipefail
-          bash scripts/locate.sh work/extracted | tee work/locations.env
-          grep -E '^[A-Za-z_][A-Za-z0-9_]*=' work/locations.env >> "$GITHUB_ENV"
-
-      - name: Build & Run Il2CppDumper
+        shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p out
+          bash scripts/locate.sh work/extracted \
+            | tee work/locations.env
 
-          UF="$PWD/${UNITY_FRAMEWORK}"
-          MD="$PWD/${METADATA}"
+          grep -E '^[A-Za-z_][A-Za-z0-9_]*=' \
+            work/locations.env >> "$GITHUB_ENV"
 
-          echo "UF=$UF"
-          echo "MD=$MD"
+      - name: Verify same app + SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          ls -lh "$UF" "$MD"
+          source work/locations.env
 
-          rm -rf tools/Il2CppDumper-src
-
-          git clone --depth 1 \
-            https://github.com/ChanGu54/Il2CppDumper.git \
-            tools/Il2CppDumper-src
-
-          cd tools/Il2CppDumper-src
-
-          echo "=== Building Il2CppDumper ==="
-
-          dotnet build Il2CppDumper.sln -c Release
-
-          DUMPER_DLL=$(find . \
-            -type f \
-            -path '*/bin/Release/net8.0/Il2CppDumper.dll' \
-            | head -1)
-
-          echo "DUMPER_DLL=$DUMPER_DLL"
-
-          [ -n "$DUMPER_DLL" ] || {
-            echo "ERROR: Il2CppDumper.dll not found"
+          test -f "$UNITY_FRAMEWORK" || {
+            echo "::error::UnityFramework not found"
             exit 1
           }
 
-          CONFIG="$(dirname "$DUMPER_DLL")/config.json"
+          test -f "$METADATA" || {
+            echo "::error::global-metadata.dat not found"
+            exit 1
+          }
+
+          python3 - "$UNITY_FRAMEWORK" "$METADATA" <<'PY'
+          import sys
+          from pathlib import Path
+
+          uf = Path(sys.argv[1]).resolve()
+          md = Path(sys.argv[2]).resolve()
+
+          def app_root(path):
+              for parent in path.parents:
+                  if parent.suffix == ".app":
+                      return parent
+              return None
+
+          uf_app = app_root(uf)
+          md_app = app_root(md)
+
+          print("UnityFramework:", uf)
+          print("Metadata:", md)
+          print("UnityFramework app:", uf_app)
+          print("Metadata app:", md_app)
+
+          if uf_app is None or md_app is None:
+              print("::error::Could not identify .app root")
+              raise SystemExit(1)
+
+          if uf_app != md_app:
+              print(f"::error::Files belong to different app bundles: {uf_app} vs {md_app}")
+              raise SystemExit(1)
+
+          print("Verified: both files belong to the same app bundle")
+          PY
+
+          UF_SHA=$(sha256sum "$UNITY_FRAMEWORK" | awk '{print $1}')
+          MD_SHA=$(sha256sum "$METADATA" | awk '{print $1}')
+
+          {
+            echo "UNITY_FRAMEWORK_SHA256=$UF_SHA"
+            echo "METADATA_SHA256=$MD_SHA"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "UNITY_FRAMEWORK_SHA256=$UF_SHA"
+            echo "METADATA_SHA256=$MD_SHA"
+          } >> work/locations.env
+
+          echo "UnityFramework SHA256: $UF_SHA"
+          echo "Metadata SHA256: $MD_SHA"
+
+      - name: Clone Il2CppDumper
+        run: |
+          set -euo pipefail
+
+          rm -rf tools/Il2CppDumper
+
+          git clone --depth 1 \
+            https://github.com/ChanGu54/Il2CppDumper.git \
+            tools/Il2CppDumper
+
+      - name: Build Il2CppDumper
+        run: |
+          set -euo pipefail
+
+          cd tools/Il2CppDumper
+
+          # Neutralize Console.ReadKey() to avoid SIGABRT (exit 134) on CI
+          grep -RIl "Console.ReadKey" . | xargs -r sed -i 's/Console\.ReadKey();/\/\/ Console.ReadKey();/g'
+
+          if ! dotnet build Il2CppDumper.sln -c Release; then
+            echo "::warning::Solution build failed; trying csproj"
+
+            dotnet build \
+              Il2CppDumper/Il2CppDumper.csproj \
+              -c Release
+          fi
+
+      - name: Locate dumper
+        id: locate_dll
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DLL=$(find tools/Il2CppDumper \
+            -type f \
+            -path '*/bin/Release/*/Il2CppDumper.dll' \
+            -print -quit)
+
+          if [ -z "$DLL" ]; then
+            echo "::error::Il2CppDumper.dll not found"
+            find tools/Il2CppDumper -name '*.dll'
+            exit 1
+          fi
+
+          echo "dll=$DLL" >> "$GITHUB_OUTPUT"
+          echo "Found: $DLL"
+
+      - name: Patch config.json
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DLL="${{ steps.locate_dll.outputs.dll }}"
+          CONFIG="$(dirname "$DLL")/config.json"
 
           if [ -f "$CONFIG" ]; then
-            echo "Disabling RequireAnyKey"
-
             python3 - "$CONFIG" <<'PY'
           import json
           import sys
@@ -135,84 +245,165 @@ jobs:
           path = sys.argv[1]
 
           with open(path, "r", encoding="utf-8") as f:
-              config = json.load(f)
+              cfg = json.load(f)
 
-          config["RequireAnyKey"] = False
+          settings = {
+              "RequireAnyKey": False,
+              "GenerateScriptJson": True,
+              "GenerateDummyDll": True
+          }
+
+          for key, value in settings.items():
+              if key in cfg:
+                  cfg[key] = value
+                  print("SET:", key, "=", value)
+              else:
+                  print("WARN: config key missing:", key)
 
           with open(path, "w", encoding="utf-8") as f:
-              json.dump(config, f, indent=2)
+              json.dump(cfg, f, indent=2)
 
-          print("RequireAnyKey = false")
+          print("Config update completed")
           PY
+          else
+            echo "::warning::config.json not found: $CONFIG"
           fi
 
-          cd ../../
+      - name: Run analysis
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
 
-          echo "=== Running Il2CppDumper ==="
+          UF="$PWD/${UNITY_FRAMEWORK}"
+          MD="$PWD/${METADATA}"
 
-          dotnet "$PWD/tools/Il2CppDumper-src/${DUMPER_DLL#./}" \
+          echo "UnityFramework: $UF"
+          echo "Metadata: $MD"
+
+          ls -lh "$UF" "$MD"
+
+          set +e
+          dotnet "${{ steps.locate_dll.outputs.dll }}" \
             "$UF" \
             "$MD" \
-            "$PWD/out" \
-            2>&1 | tee out/dumper.log
+            "$PWD/output" \
+            2>&1 | tee output/dumper.log
 
-          echo "=== Dumper log ==="
-          tail -80 out/dumper.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
 
-          echo "=== Output files ==="
-          ls -lah out
+          echo "Dumper exit code: $STATUS"
 
-          if [ ! -f out/dump.cs ]; then
-            echo "ERROR: dump.cs not produced"
+          echo "=== Dumper log tail ==="
+          tail -100 output/dumper.log || true
+
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::Il2CppDumper failed with exit code $STATUS"
+            exit "$STATUS"
+          fi
+
+          if [ ! -s output/dump.cs ]; then
+            echo "::error::dump.cs missing or empty"
             exit 1
           fi
 
-      - name: Parse dump.cs → targets.json
-        run: |
-          if [ -f out/dump.cs ]; then
-            python3 scripts/parse_dump_v2.py out/dump.cs > out/targets.json || true
-            echo "=== First 80 lines of targets.json ==="
-            head -80 out/targets.json || true
-          else
-            echo "dump.cs not produced"
+          LINES=$(wc -l < output/dump.cs)
+
+          echo "dump.cs lines: $LINES"
+
+          if [ "$LINES" -le 100 ]; then
+            echo "::error::dump.cs is incomplete (100 lines or fewer)"
+            exit 1
           fi
 
-      - name: Diagnose dump.cs
+          echo "Dumper output passed basic validation"
+
+      - name: Parse dump.cs
+        if: always()
+        shell: bash
         run: |
-          if [ -f out/dump.cs ]; then
-            echo "Total lines: $(wc -l < out/dump.cs)"
-            echo "Total classes: $(grep -cE '^public (sealed |abstract |static )*class ' out/dump.cs || true)"
-            echo "=== Key class search ==="
-            grep -nE "^public (sealed |abstract |static )*class (Player|PlayerManager|GameManager|RoomManager|Camera|Transform)\b" out/dump.cs | head -40 || true
-            echo "=== Image headers ==="
-            grep -E "Image [0-9]+:" out/dump.cs | head -20 || true
-          else
-            echo "No dump.cs"
+          set -uo pipefail
+
+          if [ ! -s output/dump.cs ]; then
+            echo "::warning::dump.cs missing — skipping parse"
+            exit 0
           fi
+
+          ARGS=(output/dump.cs)
+
+          if [ -s output/script.json ]; then
+            ARGS+=(output/script.json)
+          fi
+
+          if ! python3 scripts/parse_dump_v2.py "${ARGS[@]}" > output/targets.json; then
+            echo "::warning::parse_dump_v2 failed"
+            exit 0
+          fi
+
+          if [ ! -s output/targets.json ]; then
+            echo "::warning::targets.json empty"
+            exit 0
+          fi
+
+          echo "=== targets.json ==="
+          head -80 output/targets.json
+
+      - name: Extract Fluorite information
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          if [ ! -f scripts/parse_fluorite.py ]; then
+            echo "::warning::parse_fluorite.py missing"
+            exit 0
+          fi
+
+          if ! python3 scripts/parse_fluorite.py work/extracted > output/fluorite_offsets.json; then
+            echo "::warning::parse_fluorite failed"
+            exit 0
+          fi
+
+          if [ ! -s output/fluorite_offsets.json ]; then
+            echo "::warning::fluorite_offsets.json empty"
+            exit 0
+          fi
+
+          echo "=== fluorite_offsets.json ==="
+          head -80 output/fluorite_offsets.json
+
+      - name: List generated files
+        if: always()
+        run: |
+          echo "Generated output:"
+
+          find output -maxdepth 3 -type f \
+            -printf '%p (%s bytes)\n' || true
+
+          echo "=== Locations ==="
+          cat work/locations.env 2>/dev/null || true
 
       - name: Package outputs
+        if: always()
         run: |
-          if [ -d out ]; then
-            cd out
-            zip -qr ../dump_${GAME_NAME}.zip . || true
+          set -euo pipefail
+
+          if [ -d output ]; then
+            cd output
+            zip -qr "../dump_${GAME_NAME}.zip" .
             cd ..
           fi
-          ls -lh dump_${GAME_NAME}.zip 2>/dev/null || true
 
-      - name: Upload artifacts
+          ls -lh "dump_${GAME_NAME}.zip" 2>/dev/null || true
+
+      - name: Upload analysis results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: il2cpp-${{ env.GAME_NAME }}-${{ github.run_id }}
           path: |
-            out/dump.cs
-            out/script.py
-            out/script.json
-            out/il2cpp.h
-            out/stringliteral.json
-            out/targets.json
-            out/dumper.log
-            out/DummyDll/**
+            output/**
             dump_${{ env.GAME_NAME }}.zip
             work/locations.env
           retention-days: 7
