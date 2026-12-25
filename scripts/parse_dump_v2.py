@@ -1,102 +1,91 @@
 #!/usr/bin/env python3
-from pathlib import Path
+# parse_dump_v2.py — exact class names + keyword fallback + robust method regex + header report
 import re
+import sys
+import json
 
-def find_file(name):
-    matches = list(Path('.').rglob(name))
-    return matches[0] if matches else None
+EXACT = {
+    "Player", "PlayerManager", "GameManager", "RoomManager", "MatchManager",
+    "LocalPlayer", "FPPlayer", "FFPlayer", "Character", "Bone",
+    "Camera", "Transform", "GameObject", "MonoBehaviour",
+    "Weapon", "PlayerEntity", "PlayerInfo", "PlayerBehaviour",
+    "InGamePlayer", "IngamePlayer", "BattlePlayer",
+    "GameFacade", "Room", "PlayerData", "Avatar", "Hitbox",
+    "Entity", "EntityManager", "WeaponManager", "CameraController",
+}
 
-# ---------- PATCH 1: methodIndex re-added in v31 ----------
-mc = find_file('MetadataClass.cs')
-if mc:
-    s = mc.read_text(encoding='utf-8')
-    if '[Version(Min = 31)]' not in s and 'methodIndex;' in s:
-        s2, n = re.subn(
-            r'(\s*)public\s+int\s+methodIndex;',
-            r'\1[Version(Min = 31)]\n\1public int methodIndex;',
-            s, count=1
-        )
-        if n:
-            mc.write_text(s2, encoding='utf-8')
-            print('PATCH 1 OK: MetadataClass.cs methodIndex [Version(Min=31)]')
-        else:
-            print('PATCH 1 WARN: methodIndex declaration not found')
-    else:
-        print('PATCH 1 OK: already patched or present')
-else:
-    print('PATCH 1 WARN: MetadataClass.cs missing')
+KEYWORDS = re.compile(
+    r'(?i)(Player|Entity|Camera|Transform|Weapon|Health|Room|Game|Local|Matrix|Bone|Team|Enemy|Position|Character|Avatar|Hitbox|Damage|Score|Hud|UI)'
+)
 
-# ---------- PATCH 2: SizeOf multi VersionAttribute ----------
-md = find_file('Metadata.cs')
-if md:
-    s = md.read_text(encoding='utf-8')
-    pat = re.compile(
-        r'Attribute\.GetCustomAttribute\s*\(\s*(\w+)\s*,\s*typeof\s*\(\s*VersionAttribute\s*\)\s*\)'
+
+def parse(path):
+    txt = open(path, encoding="utf-8", errors="ignore").read()
+
+    images = re.findall(r'//\s*Image\s+\d+:\s*([^\s]+)', txt)
+    assemblies = list(dict.fromkeys(images))
+
+    classes = {}
+    decl_re = re.compile(
+        r'(?:public|internal|private)?\s*'
+        r'(?:sealed\s+|abstract\s+|static\s+|unsafe\s+|partial\s+|readonly\s+)*'
+        r'(?:class|struct)\s+([A-Za-z0-9_<>]+)',
     )
-    s2, n = pat.subn(r'GetVersionAttribute(\1)', s)
 
-    pat2 = re.compile(r'(\w+)\.GetCustomAttribute\s*<\s*VersionAttribute\s*>\s*\(\s*\)')
-    s2, n2 = pat2.subn(r'GetVersionAttribute(\1)', s2)
+    for m in decl_re.finditer(txt):
+        name = m.group(1)
+        if name not in EXACT and not KEYWORDS.search(name):
+            continue
 
-    helper = '''        private VersionAttribute GetVersionAttribute(FieldInfo field)
-        {
-            var attrs = (VersionAttribute[])Attribute.GetCustomAttributes(field, typeof(VersionAttribute));
-            if (attrs.Length == 0)
-                return null;
-            foreach (var a in attrs)
-            {
-                if (Version >= a.Min && Version <= a.Max)
-                    return a;
-            }
-            return new VersionAttribute { Min = 999.0, Max = -999.0 };
+        start = txt.find("{", m.end())
+        if start < 0:
+            continue
+
+        depth, i = 1, start + 1
+        while i < len(txt) and depth:
+            if txt[i] == '{':
+                depth += 1
+            elif txt[i] == '}':
+                depth -= 1
+            i += 1
+
+        body = txt[start:i]
+
+        fields = re.findall(
+            r'\b(?:public|private|protected|internal)?\s*'
+            r'(?:readonly\s+|static\s+|const\s+)?'
+            r'([\w\.\<\>\[\]\?,]+)\s+(\w+);\s*//\s*0x([0-9A-Fa-f]+)',
+            body,
+        )
+
+        methods = []
+        meth_re = re.compile(
+            r'//\s*RVA:\s*0x([0-9A-Fa-f]+)[^\n]*\n'
+            r'([^\n]*?)\b([\w\.\<\>]+)\s+([\w]+)\s*\(([^\)]*)\)\s*\{',
+            re.MULTILINE,
+        )
+        for rva, mods, ret, mname, args in meth_re.findall(body):
+            methods.append({
+                "rva": "0x" + rva,
+                "ret": ret,
+                "name": mname,
+                "args": args.strip(),
+                "modifiers": mods.strip(),
+            })
+
+        if name in classes:
+            name = name + "#2"
+        classes[name] = {
+            "fields": [{"type": t, "name": n, "offset": "0x" + o} for t, n, o in fields],
+            "methods": methods,
         }
 
-'''
+    return {"assemblies": assemblies, "classes": classes}
 
-    if 'private VersionAttribute GetVersionAttribute(' not in s2:
-        idx = s2.find('public int SizeOf(')
-        if idx != -1:
-            s2 = s2[:idx] + helper + s2[idx:]
-        else:
-            idx = s2.rfind('}')
-            if idx != -1:
-                s2 = s2[:idx] + '\n' + helper + s2[idx:]
 
-    md.write_text(s2, encoding='utf-8')
-    print(f'PATCH 2 OK: Metadata.cs patched ({n + n2} call sites replaced)')
-else:
-    print('PATCH 2 WARN: Metadata.cs missing')
-
-# ---------- PATCH 3: GetMethodSpecName bounds guard ----------
-ie = find_file('Il2CppExecutor.cs')
-if ie:
-    s = ie.read_text(encoding='utf-8')
-    m = re.search(r'(public\s+string\s+GetMethodSpecName\s*\(([^)]*)\)\s*\{)', s)
-    if m:
-        params = m.group(2)
-        pm = re.search(r'Il2CppMethodSpec\s+(\w+)', params)
-        var = pm.group(1) if pm else 'methodSpec'
-        guard = (
-            f'\n            if ({var}.methodDefinitionIndex < 0 || '
-            f'{var}.methodDefinitionIndex >= metadata.methodDefs.Length) '
-            f'return "<MethodSpecInvalid>";\n'
-        )
-        if '<MethodSpecInvalid>' not in s:
-            s2 = s[:m.end()] + guard + s[m.end():]
-            ie.write_text(s2, encoding='utf-8')
-            print(f'PATCH 3 OK: bounds guard injected into {ie}')
-        else:
-            print('PATCH 3 OK: already patched')
-    else:
-        print(f'PATCH 3 WARN: GetMethodSpecName signature not found in {ie}')
-else:
-    print('PATCH 3 WARN: Il2CppExecutor.cs not found')
-
-# ---------- PATCH 4: neutralize Console.ReadKey ----------
-neutralized = 0
-for p in Path('.').rglob('*.cs'):
-    t = p.read_text(encoding='utf-8', errors='ignore')
-    if 'Console.ReadKey();' in t:
-        p.write_text(t.replace('Console.ReadKey();', '// Console.ReadKey();'), encoding='utf-8')
-        neutralized += 1
-print(f'Console.ReadKey neutralized in {neutralized} file(s)')
+if __name__ == "__main__":
+    p = sys.argv[1] if len(sys.argv) > 1 else "dump.cs"
+    res = parse(p)
+    if not res["classes"]:
+        print("WARN: no target classes matched — dump.cs may contain headers only", file=sys.stderr)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
