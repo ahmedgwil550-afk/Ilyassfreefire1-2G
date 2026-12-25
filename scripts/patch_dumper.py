@@ -72,14 +72,32 @@ def find_matching_brace(s, open_idx):
     return -1
 
 
-# ---------- PATCH 1: check only (do NOT corrupt v31 methodIndex) ----------
+# ---------- PATCH 1: ensure methodIndex has [Version(Min = 31)] ----------
 mc = find_file('MetadataClass.cs')
 if mc:
-    print('PATCH 1 SKIP: keeping Perfare MetadataClass.cs v31 layout untouched')
+    s = mc.read_text(encoding='utf-8')
+    # Check if the exact field already has [Version(Min = 31)] immediately above it
+    pat_existing = re.compile(
+        r'\[Version\(Min\s*=\s*31\)\]\s*\n\s*public\s+int\s+methodIndex;'
+    )
+    if pat_existing.search(s):
+        print('PATCH 1 OK: methodIndex already has [Version(Min = 31)]')
+    else:
+        s2, n = re.subn(
+            r'(\s*)(public\s+int\s+methodIndex;)',
+            r'\1[Version(Min = 31)]\n\1\2',
+            s,
+            count=1
+        )
+        if n:
+            mc.write_text(s2, encoding='utf-8')
+            print('PATCH 1 OK: inserted [Version(Min = 31)] before methodIndex')
+        else:
+            print('PATCH 1 WARN: public int methodIndex; not found')
 else:
     print('PATCH 1 WARN: MetadataClass.cs missing')
 
-# ---------- PATCH 2: SizeOf multi VersionAttribute ----------
+# ---------- PATCH 2: SizeOf handles multiple VersionAttribute ----------
 md = find_file('Metadata.cs')
 if md:
     s = md.read_text(encoding='utf-8')
@@ -127,54 +145,63 @@ if ie:
     if '<MethodSpecInvalid>' in s:
         print('PATCH 3 OK: already patched')
     else:
-        key = 'string GetMethodSpecName(Il2CppMethodSpec'
-        idx = s.find(key)
-        if idx == -1:
-            print(f'PATCH 3 WARN: declaration not found in {ie}')
+        pat = re.compile(
+            r'(public\s+string\s+GetMethodSpecName\s*\(\s*Il2CppMethodSpec\s+(\w+)[^)]*\)\s*\{)'
+        )
+        m = pat.search(s)
+        if not m:
+            print(f'PATCH 3 WARN: GetMethodSpecName declaration not matched in {ie}')
         else:
-            paren = s.find('(', idx)
-            depth_p = 0
-            i = paren
-            while i < len(s):
-                if s[i] == '(':
-                    depth_p += 1
-                elif s[i] == ')':
-                    depth_p -= 1
-                    if depth_p == 0:
-                        break
-                i += 1
-            params = s[paren + 1:i]
-            pm = re.search(r'Il2CppMethodSpec\s+(\w+)', params)
-            var = pm.group(1) if pm else 'methodSpec'
-
-            brace = s.find('{', i)
-            if brace == -1:
-                print(f'PATCH 3 WARN: opening brace not found in {ie}')
+            var = m.group(2)
+            brace = s.find('{', m.start())
+            close = find_matching_brace(s, brace)
+            if close == -1:
+                print(f'PATCH 3 WARN: matching brace not found')
             else:
-                close = find_matching_brace(s, brace)
-                if close == -1:
-                    print(f'PATCH 3 WARN: matching brace not found in {ie}')
-                else:
-                    body = s[brace + 1:close]
-                    guard = (
-                        f'\n            if ({var}.methodDefinitionIndex < 0 || '
-                        f'{var}.methodDefinitionIndex >= metadata.methodDefs.Length) '
-                        f'return "<MethodSpecInvalid>";\n'
-                    )
-                    wrapped = (
-                        '\n            try\n            {'
-                        + guard + body +
-                        '\n            }\n            catch (Exception)\n            {\n'
-                        '                return "<MethodSpecInvalid>";\n'
-                        '            }\n        '
-                    )
-                    s2 = s[:brace + 1] + wrapped + s[close:]
-                    ie.write_text(s2, encoding='utf-8')
-                    print(f'PATCH 3 OK: wrapped GetMethodSpecName at {ie}')
+                body = s[brace + 1:close]
+                guard = (
+                    f'\n            if ({var}.methodDefinitionIndex < 0 || '
+                    f'{var}.methodDefinitionIndex >= metadata.methodDefs.Length) '
+                    f'return "<MethodSpecInvalid>";\n'
+                )
+                wrapped = (
+                    '\n            try\n            {'
+                    + guard + body +
+                    '\n            }\n            catch (Exception)\n            {\n'
+                    '                return "<MethodSpecInvalid>";\n'
+                    '            }\n        '
+                )
+                s2 = s[:brace + 1] + wrapped + s[close:]
+                ie.write_text(s2, encoding='utf-8')
+                print(f'PATCH 3 OK: wrapped GetMethodSpecName in try/catch + bounds guard ({ie})')
 else:
     print('PATCH 3 WARN: Il2CppExecutor.cs not found')
 
-# ---------- PATCH 4: neutralize Console.ReadKey ----------
+# ---------- PATCH 4: wrap StructGenerator.AddRGCTX / FillRGCTXInfo defensively ----------
+sg = find_file('StructGenerator.cs')
+if sg:
+    s = sg.read_text(encoding='utf-8')
+    if '// ALPHA_XK_RGCTX_GUARD' not in s:
+        # Wrap FillRGCTXInfo call site inside AddRGCTX loop with try/catch
+        pat = re.compile(r'(FillRGCTXInfo\s*\([^;]+\);)')
+        def repl(m):
+            call = m.group(1)
+            return (
+                '// ALPHA_XK_RGCTX_GUARD\n'
+                '                try { ' + call + ' } catch (Exception) { }'
+            )
+        s2, n = pat.subn(repl, s)
+        if n:
+            sg.write_text(s2, encoding='utf-8')
+            print(f'PATCH 4 OK: guarded {n} FillRGCTXInfo call(s) in StructGenerator.cs')
+        else:
+            print('PATCH 4 WARN: FillRGCTXInfo call site not found')
+    else:
+        print('PATCH 4 OK: StructGenerator already guarded')
+else:
+    print('PATCH 4 WARN: StructGenerator.cs not found')
+
+# ---------- PATCH 5: neutralize Console.ReadKey ----------
 neutralized = 0
 for p in Path('.').rglob('*.cs'):
     t = p.read_text(encoding='utf-8', errors='ignore')
